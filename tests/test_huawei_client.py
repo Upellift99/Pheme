@@ -1,7 +1,8 @@
 import pytest
+import requests
 
 from pheme import huawei_client
-from pheme.huawei_client import HuaweiClient, normalize_messages
+from pheme.huawei_client import CpeTimeoutError, HuaweiClient, normalize_messages
 
 
 class FakeSmsApi:
@@ -37,8 +38,11 @@ class FakeSmsApi:
 
 
 class FakeConnection:
-    def __init__(self, url):
+    last_timeout = "unset"
+
+    def __init__(self, url, timeout=None):
         self.url = url
+        FakeConnection.last_timeout = timeout
 
     def __enter__(self):
         return self
@@ -71,6 +75,46 @@ def test_url_encodes_credentials():
     assert client.host == "192.168.8.1"
     assert "ad%20min" in client._url
     assert "p%40ss%2Fw" in client._url
+
+
+# --- timeout -----------------------------------------------------------
+
+
+def test_every_session_carries_a_timeout_by_default(patch_network):
+    """Without one, ``requests`` waits forever and the calling loop hangs."""
+    patch_network(FakeSmsApi())
+    _client().sms_count()
+    assert FakeConnection.last_timeout == 30.0
+
+
+def test_timeout_is_configurable_and_zero_disables_it(patch_network):
+    patch_network(FakeSmsApi())
+    HuaweiClient("192.168.8.1", "admin", "pw", timeout=7.5).sms_count()
+    assert FakeConnection.last_timeout == 7.5
+    HuaweiClient("192.168.8.1", "admin", "pw", timeout=0).sms_count()
+    assert FakeConnection.last_timeout is None
+
+
+def test_network_timeout_surfaces_as_cpe_timeout(patch_network):
+    api = patch_network(FakeSmsApi())
+
+    def hang():
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    api.sms_count = hang
+    with pytest.raises(CpeTimeoutError, match="did not answer within 30s"):
+        _client().sms_count()
+
+
+def test_other_errors_are_not_disguised_as_timeouts(patch_network):
+    api = patch_network(FakeSmsApi())
+
+    def refuse():
+        raise requests.exceptions.ConnectionError("refused")
+
+    api.sms_count = refuse
+    with pytest.raises(requests.exceptions.ConnectionError):
+        _client().sms_count()
 
 
 # --- list_inbox --------------------------------------------------------

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 _LAST_INBOUND_PHONE = "last_inbound_phone"
 _SYNC_TOKEN = "sync_token"
+_LAST_POLL = "last_poll"
 
 
 def _utcnow() -> str:
@@ -62,6 +63,13 @@ class Store:
     def last_inbound_phone(self) -> str | None:
         return self.get_meta(_LAST_INBOUND_PHONE)
 
+    # --- inbound heartbeat ---------------------------------------------
+
+    def touch_last_poll(self) -> None:
+        """Record that the inbound loop is alive (read by the healthcheck)."""
+        with self._lock, self._conn:
+            self._set_meta(_LAST_POLL, _utcnow())
+
     # --- outbound sync token -------------------------------------------
 
     def get_sync_token(self) -> str | None:
@@ -90,3 +98,29 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+
+def read_last_poll(path: str) -> datetime.datetime | None:
+    """Return when the inbound loop last reported in, or ``None`` if unknown.
+
+    Opens the state file read-only, from outside the bridge process (the Docker
+    healthcheck). ``None`` covers every "cannot tell" case — no state file yet,
+    a file written by a version that kept no heartbeat — so that the caller only
+    reports a stall it has actually observed.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (_LAST_POLL,)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(row[0])
+    except ValueError:
+        return None

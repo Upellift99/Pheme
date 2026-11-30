@@ -75,6 +75,9 @@ class Config:
     # Un envoi refusé par un CPE occupé passe presque toujours au second essai.
     send_retries: int = 1
     send_retry_delay: float = 5.0
+    # Délai au-delà duquel une requête restée sans réponse du CPE est abandonnée.
+    # Sans lui, une connexion suspendue fige la boucle sans lever d'erreur.
+    cpe_timeout: float = 30.0
 
     @classmethod
     def from_env(cls) -> Config:
@@ -96,4 +99,5 @@ class Config:
             send_min_interval=_float("SEND_MIN_INTERVAL", 5.0),
             send_retries=_int("SEND_RETRIES", 1),
             send_retry_delay=_float("SEND_RETRY_DELAY", 5.0),
+            cpe_timeout=_float("CPE_TIMEOUT", 30.0),
         )

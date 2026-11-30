@@ -33,19 +33,20 @@ async def run() -> None:
                 "delete_after_relay": cfg.delete_after_relay,
                 "alert_after_failures": cfg.alert_after_failures,
                 "send_min_interval": cfg.send_min_interval,
+                "cpe_timeout": cfg.cpe_timeout,
             }
         },
     )
 
     store = Store(cfg.state_db)
-    huawei = HuaweiClient(cfg.huawei_host, cfg.huawei_user, cfg.huawei_password)
+    huawei = HuaweiClient(cfg.huawei_host, cfg.huawei_user, cfg.huawei_password, cfg.cpe_timeout)
     matrix = MatrixClient(
         cfg.matrix_homeserver, cfg.matrix_token, cfg.matrix_room_id, cfg.matrix_user_id
     )
 
     # Un seul portail pour les deux boucles : le CPE ne supporte pas qu'un poll
     # d'inbox et un envoi se chevauchent.
-    gate = CpeGate(cfg.send_min_interval)
+    gate = CpeGate.from_config(cfg)
 
     try:
         await asyncio.gather(

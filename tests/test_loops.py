@@ -1,11 +1,12 @@
 import asyncio
+import threading
 import time
 
 import pytest
 
 from pheme import loops
 from pheme.config import Config
-from pheme.huawei_client import Sms
+from pheme.huawei_client import CpeTimeoutError, Sms
 from pheme.matrix_client import MatrixMessage
 
 BOT = "@phemebot:example.org"
@@ -107,6 +108,10 @@ class FakeStore:
         self.marks = []
         self.sync_token = sync_token
         self.last_phone = last_phone
+        self.poll_touches = 0
+
+    def touch_last_poll(self):
+        self.poll_touches += 1
 
     def is_relayed(self, index):
         return index in self.relayed_indices
@@ -363,6 +368,47 @@ def test_inbound_survives_matrix_failure_while_alerting(stop_after):
     assert len(calls) == 4
 
 
+def test_inbound_leaves_a_heartbeat_every_cycle_even_when_failing(stop_after):
+    """The healthcheck tells a stuck loop from a failing one by this heartbeat."""
+    huawei = FakeHuawei()
+    huawei.list_error = RuntimeError("cpe down")
+    store = FakeStore()
+    stop_after(3)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loops.inbound_loop(make_cfg(), huawei, FakeMatrix(), store))
+
+    assert store.poll_touches == 3
+
+
+def test_inbound_counts_a_hung_cpe_as_a_failure_and_alerts(stop_after):
+    """A CPE call that never returns must become a reported outage, not silence."""
+    release = threading.Event()
+
+    class HungHuawei(FakeHuawei):
+        def list_inbox(self):
+            release.wait(0.3)  # stands for a socket that never answers
+            return []
+
+    matrix = FakeMatrix()
+    gate = loops.CpeGate(min_send_interval=0.0, op_timeout=0.02)
+    stop_after(2)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                loops.inbound_loop(
+                    make_cfg(alert_after_failures=2), HungHuawei(), matrix, FakeStore(), gate
+                )
+            )
+    finally:
+        release.set()
+
+    assert len(matrix.notifications) == 1
+    assert "CpeTimeoutError" in matrix.notifications[0]
+    assert "still running after 0.02s" in matrix.notifications[0]
+
+
 # --- outbound_loop -----------------------------------------------------
 
 
@@ -545,6 +591,38 @@ def test_gate_blocks_inbox_poll_while_a_send_is_pacing():
     assert order == ["send-1", "send-2", "poll"]
 
 
+def test_gate_gives_up_on_a_hung_operation_and_frees_the_lock():
+    """Un appel bloqué ne doit pas garder le verrou : l'opération suivante passe."""
+    gate = loops.CpeGate(min_send_interval=0.0, op_timeout=0.02)
+    release = threading.Event()
+
+    async def scenario():
+        with pytest.raises(CpeTimeoutError, match="still running after 0.02s"):
+            await gate.run(release.wait, 0.3)
+        return await gate.run(lambda: "next")
+
+    try:
+        assert asyncio.run(scenario()) == "next"
+    finally:
+        release.set()
+
+
+def test_gate_passes_a_client_timeout_through_unchanged():
+    gate = loops.CpeGate(min_send_interval=0.0, op_timeout=5.0)
+
+    def timed_out():
+        raise CpeTimeoutError("CPE did not answer within 30s")
+
+    with pytest.raises(CpeTimeoutError, match="did not answer within 30s"):
+        asyncio.run(gate.run(timed_out))
+
+
+def test_gate_from_config_derives_its_deadline_from_the_cpe_timeout():
+    assert loops.CpeGate.from_config(make_cfg(cpe_timeout=30.0))._op_timeout == 120.0
+    # CPE_TIMEOUT=0 turns every timeout off, the gate's included.
+    assert loops.CpeGate.from_config(make_cfg(cpe_timeout=0.0))._op_timeout is None
+
+
 # --- envoi avec nouvel essai -------------------------------------------
 
 
@@ -600,3 +678,22 @@ def test_send_retry_propagates_cancellation():
                 make_cfg(), loops.CpeGate(0.0), Cancelling(), "+33612345678", "hi"
             )
         )
+
+
+def test_send_that_times_out_is_not_retried():
+    """Issue inconnue : renvoyer risquerait un doublon chez le destinataire."""
+
+    class TimingOut(FakeHuawei):
+        attempts = 0
+
+        def send_sms(self, number, text):
+            self.attempts += 1
+            raise CpeTimeoutError("CPE did not answer within 30s")
+
+    matrix, huawei = FakeMatrix(), TimingOut()
+    handle(make_cfg(send_retries=3), huawei, matrix, FakeStore(), "!sms +33612345678 Hi")
+
+    assert huawei.attempts == 1
+    assert len(matrix.notifications) == 1
+    assert matrix.notifications[0].startswith("⏱️")
+    assert "may or may not have been sent" in matrix.notifications[0]

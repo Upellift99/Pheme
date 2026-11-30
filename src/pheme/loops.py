@@ -8,11 +8,14 @@ import time
 
 from .commands import ReplyLast, SendSms, Usage, parse_command
 from .config import Config
-from .huawei_client import HuaweiClient, estimate_segments
+from .huawei_client import CpeTimeoutError, HuaweiClient, estimate_segments
 from .matrix_client import MatrixClient, MatrixMessage
 from .store import Store
 
 log = logging.getLogger("pheme.loops")
+
+# Garde-fou d'une opération CPE entière, en multiple du délai d'une requête.
+_OP_TIMEOUT_FACTOR = 4
 
 
 class CpeGate:
@@ -27,15 +30,40 @@ class CpeGate:
     le temps de finir un envoi avant d'en accepter un autre.
     """
 
-    def __init__(self, min_send_interval: float = 5.0) -> None:
+    def __init__(self, min_send_interval: float = 5.0, op_timeout: float | None = None) -> None:
         self._lock = asyncio.Lock()
         self._min_send_interval = min_send_interval
+        self._op_timeout = op_timeout if op_timeout and op_timeout > 0 else None
         self._last_send: float | None = None
+
+    @classmethod
+    def from_config(cls, cfg: Config) -> CpeGate:
+        # Une opération enchaîne plusieurs requêtes (login, puis l'appel) : le
+        # garde-fou laisse la place à quelques délais réseau avant de trancher.
+        return cls(cfg.send_min_interval, cfg.cpe_timeout * _OP_TIMEOUT_FACTOR)
+
+    async def _call(self, func, *args):
+        """Lance l'opération dans un thread, sans jamais l'attendre indéfiniment.
+
+        Le délai réseau du client couvre le cas courant. Ce garde-fou couvre le
+        reste (un CPE qui répond au compte-gouttes, par exemple) : sans lui, un
+        appel bloqué garderait le verrou et figerait les deux boucles sans
+        qu'aucune erreur ne soit comptée ni signalée. Le thread abandonné
+        s'éteint de lui-même à l'expiration de son propre délai réseau.
+        """
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(func, *args), self._op_timeout)
+        except TimeoutError as exc:
+            if isinstance(exc, CpeTimeoutError):
+                raise
+            raise CpeTimeoutError(
+                f"CPE operation still running after {self._op_timeout:g}s"
+            ) from exc
 
     async def run(self, func, *args):
         """Exécute une opération CPE dans un thread, verrou pris."""
         async with self._lock:
-            return await asyncio.to_thread(func, *args)
+            return await self._call(func, *args)
 
     async def send(self, func, *args):
         """Comme :meth:`run`, en respectant l'écart minimal entre deux envois."""
@@ -47,7 +75,7 @@ class CpeGate:
                     # CPE pendant que le modem finit l'envoi précédent.
                     await asyncio.sleep(wait)
             try:
-                return await asyncio.to_thread(func, *args)
+                return await self._call(func, *args)
             finally:
                 self._last_send = time.monotonic()
 
@@ -127,11 +155,14 @@ async def inbound_loop(
     ``ALERT_AFTER_FAILURES`` consecutive failed cycles the room gets one warning,
     and one all-clear once polling recovers.
     """
-    gate = gate or CpeGate(cfg.send_min_interval)
+    gate = gate or CpeGate.from_config(cfg)
     backoff = Backoff()
     failures = 0
     alerted = False
     while True:
+        # Battement lu par le healthcheck : il prouve que la boucle tourne
+        # encore, que le cycle réussisse ou non. Une boucle figée ne l'émet plus.
+        store.touch_last_poll()
         try:
             await _relay_new_messages(cfg, huawei, matrix, store, gate)
             backoff.reset()
@@ -176,7 +207,7 @@ async def outbound_loop(
         log.info("outbound disabled (ALLOW_OUTBOUND=false)")
         return
 
-    gate = gate or CpeGate(cfg.send_min_interval)
+    gate = gate or CpeGate.from_config(cfg)
     backoff = Backoff()
     since = store.get_sync_token()
     while since is None:
@@ -228,6 +259,10 @@ async def _send_with_retry(
             return await gate.send(huawei.send_sms, number, text)
         except asyncio.CancelledError:
             raise
+        except CpeTimeoutError:
+            # Issue inconnue : le SMS est peut-être parti. Le renvoyer risquerait
+            # un doublon chez le destinataire, donc pas de nouvel essai.
+            raise
         except Exception:  # noqa: BLE001 — on retente puis on relaie l'échec
             if attempt == attempts:
                 raise
@@ -252,7 +287,7 @@ async def _handle_message(
     message: MatrixMessage,
     gate: CpeGate | None = None,
 ) -> None:
-    gate = gate or CpeGate(cfg.send_min_interval)
+    gate = gate or CpeGate.from_config(cfg)
     command = parse_command(message.body, message.sender, cfg.matrix_user_id)
     if command is None:
         return
@@ -274,6 +309,13 @@ async def _handle_message(
     segments = estimate_segments(text)
     try:
         result = await _send_with_retry(cfg, gate, huawei, number, text)
+    except CpeTimeoutError:
+        log.exception("sms send timed out", extra={"extra_fields": {"number": number}})
+        await matrix.notify(
+            f"⏱️ No answer from the CPE while sending to {number}. "
+            "The SMS may or may not have been sent — not retried, to avoid a duplicate."
+        )
+        return
     except Exception:  # noqa: BLE001
         log.exception("failed to send sms", extra={"extra_fields": {"number": number}})
         await matrix.notify(f"❌ Failed to send SMS to {number}.")

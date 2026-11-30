@@ -81,6 +81,24 @@ def test_run_logs_alert_threshold_at_startup(monkeypatch, caplog):
     startup = [r for r in caplog.records if r.msg == "starting pheme"]
     assert startup, "no startup record logged"
     assert startup[0].extra_fields["alert_after_failures"] == 5
+    assert startup[0].extra_fields["cpe_timeout"] == 30.0
+
+
+def test_run_gives_the_cpe_client_and_gate_a_timeout(monkeypatch):
+    """Neither may be built without one: that is what let the bridge hang."""
+    matrix, store = FakeMatrix(), FakeStore()
+    seen = {}
+
+    async def capture_loop(cfg, huawei, matrix, store, gate):
+        seen["gate"] = gate
+
+    wire(monkeypatch, make_cfg(), matrix, store, capture_loop)
+    monkeypatch.setattr(main, "HuaweiClient", lambda *args: seen.setdefault("client_args", args))
+
+    asyncio.run(main.run())
+
+    assert seen["client_args"] == ("192.168.8.1", "admin", "pw", 30.0)
+    assert seen["gate"]._op_timeout == 120.0
 
 
 def test_run_closes_resources_even_on_loop_error(monkeypatch):
