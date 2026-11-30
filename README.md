@@ -48,6 +48,14 @@ like a quiet one. After `ALERT_AFTER_FAILURES` consecutive failed polls the room
 gets one warning naming the underlying error, and one all-clear once polling
 recovers. One message per outage, not one per failed cycle.
 
+**No call waits forever:** a request the CPE leaves unanswered for `CPE_TIMEOUT`
+seconds is abandoned and counted as a failed poll like any other error. Without
+that limit a connection dropped silently (a Wi-Fi blip on the way to the CPE is
+enough) froze the inbound loop for good: no error, so no retry and no alert,
+while the container kept reporting healthy. A send that times out is reported in
+the room but **not retried** — the SMS may already have left, and a second
+attempt could deliver it twice.
+
 ## Command syntax (outbound)
 
 Type these in the bridged Matrix room:
@@ -161,6 +169,7 @@ All configuration is via environment variables (see `.env.example`):
 | `SEND_MIN_INTERVAL` | `5` | Seconds enforced between two outbound SMS. `0` disables the spacing. |
 | `SEND_RETRIES` | `1` | Extra attempts when the CPE refuses a send. `0` disables. |
 | `SEND_RETRY_DELAY` | `5` | Seconds waited before a new attempt. |
+| `CPE_TIMEOUT` | `30` | Seconds a CPE request may stay unanswered before it is abandoned. `0` waits forever (not recommended). |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 
 ## Running
@@ -181,8 +190,12 @@ uid — hence the `chown` above. Skip it and SQLite fails at startup with
 `unable to open database file`. (Alternatively, add `user: root` to the service
 in `docker-compose.yml` to sidestep ownership entirely.)
 
-The container exposes a healthcheck based on the CPE's `sms_count()` — the
-container is reported healthy only while the CPE is reachable.
+The container exposes a healthcheck that passes only while the CPE answers
+`sms_count()` **and** the inbound loop is still polling: the loop leaves a
+heartbeat in the state file, and the container turns `unhealthy` once that
+heartbeat is older than 15 minutes (or 5 × `POLL_INTERVAL`, whichever is
+longer). Docker does not restart an unhealthy container by itself — treat
+`unhealthy` as "restart me".
 
 Prefer the prebuilt multi-arch image instead of building locally? Replace the
 `build: .` line in `docker-compose.yml` with:

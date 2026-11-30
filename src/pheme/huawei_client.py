@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import quote
 
+import requests
 from huawei_lte_api.Client import Client
 from huawei_lte_api.Connection import Connection
 from huawei_lte_api.enums.sms import BoxTypeEnum, SortTypeEnum
@@ -29,6 +30,14 @@ _GSM7_BASIC = (
 _GSM7_EXT = "\f^{}\\[~]|€"
 GSM7_SINGLE = set(_GSM7_BASIC)
 GSM7_EXT = set(_GSM7_EXT)
+
+
+class CpeTimeoutError(TimeoutError):
+    """The CPE did not answer in time.
+
+    Kept distinct from other failures because the outcome is unknown: a send
+    that timed out may still have gone through, so it must not be retried.
+    """
 
 
 @dataclass(frozen=True)
@@ -83,14 +92,21 @@ def estimate_segments(text: str) -> int:
 
 
 class HuaweiClient:
-    def __init__(self, host: str, user: str, password: str) -> None:
+    def __init__(self, host: str, user: str, password: str, timeout: float = 30.0) -> None:
         self._url = f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}/"
         self.host = host
+        # ``requests`` waits forever by default: a connection the CPE (or the
+        # Wi-Fi link to it) silently drops would hang the calling loop for good,
+        # with no error to count or report. ``0`` restores that behaviour.
+        self._timeout = timeout if timeout > 0 else None
 
     @contextmanager
     def _client(self) -> Iterator[Client]:
-        with Connection(self._url) as connection:
-            yield Client(connection)
+        try:
+            with Connection(self._url, timeout=self._timeout) as connection:
+                yield Client(connection)
+        except requests.exceptions.Timeout as exc:
+            raise CpeTimeoutError(f"CPE did not answer within {self._timeout:g}s") from exc
 
     def list_inbox(self) -> list[Sms]:
         with self._client() as client:

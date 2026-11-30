@@ -25,6 +25,7 @@ def clean_env(monkeypatch):
         "ALLOW_OUTBOUND",
         "ALERT_AFTER_FAILURES",
         "LOG_LEVEL",
+        "CPE_TIMEOUT",
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -116,6 +117,7 @@ def test_from_env_defaults(clean_env):
     assert cfg.allow_outbound is True
     assert cfg.alert_after_failures == 5
     assert cfg.log_level == "INFO"
+    assert cfg.cpe_timeout == 30.0
 
 
 def test_from_env_overrides_and_strips_homeserver_slash(clean_env):
@@ -131,6 +133,7 @@ def test_from_env_overrides_and_strips_homeserver_slash(clean_env):
     clean_env.setenv("ALLOW_OUTBOUND", "no")
     clean_env.setenv("ALERT_AFTER_FAILURES", "0")
     clean_env.setenv("LOG_LEVEL", "DEBUG")
+    clean_env.setenv("CPE_TIMEOUT", "12.5")
 
     cfg = Config.from_env()
 
@@ -144,6 +147,7 @@ def test_from_env_overrides_and_strips_homeserver_slash(clean_env):
     assert cfg.allow_outbound is False
     assert cfg.alert_after_failures == 0
     assert cfg.log_level == "DEBUG"
+    assert cfg.cpe_timeout == 12.5
 
 
 def test_from_env_missing_required_raises(clean_env):
