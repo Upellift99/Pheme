@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Upellift99" }]
 dependencies = [
     "huawei-lte-api>=2.0.1",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
 ]
 
 [project.optional-dependencies]
