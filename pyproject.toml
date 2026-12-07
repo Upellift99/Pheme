@@ -14,7 +14,7 @@ dependencies = [
     "huawei-lte-api>=3.0.0",
     "httpx>=0.29.0",
     # Imported directly to recognise a CPE call that timed out.
-    "requests>=2.32",
+    "requests>=2.34.2",
 ]
 
 [project.optional-dependencies]
